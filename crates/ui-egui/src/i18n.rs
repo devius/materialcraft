@@ -50,7 +50,12 @@ pub(crate) fn lang() -> Lang {
 pub fn offered() -> &'static [&'static Language] {
     static OFFERED: LazyLock<Vec<&'static Language>> = LazyLock::new(|| {
         let stack = crate::appearance::ui_font_stack();
-        LANGUAGES.iter().enumerate().filter(|(at, language)| *at == 0 || (I18N.from_code(language.code).is_some() && stack.covers_language(language.code, true))).map(|(_, language)| language).collect()
+        LANGUAGES
+            .iter()
+            .enumerate()
+            .filter(|(at, language)| *at == 0 || (I18N.from_code(language.code).is_some() && stack.covers_language(language.code, true)))
+            .map(|(_, language)| language)
+            .collect()
     });
     &OFFERED
 }
