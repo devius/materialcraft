@@ -33,7 +33,7 @@ const PAGE: &str = "agents";
 const CONSENT_KEY: &str = "connectAgents";
 
 /// Where the agent link stands, for the AI Agents page without the suite's `AI-MCP` flag: the launch
-/// options manage it, its problem, the port agents connect on, or off.
+/// options manage it, its problem, the port agents connect on, that it is starting, or off.
 fn status_line(ui: &mut egui::Ui, status: &AgentLinkStatus) {
     use craft_theme::variant::Tone;
     use craft_ui::contract::Show as _;
@@ -53,6 +53,9 @@ fn status_line(ui: &mut egui::Ui, status: &AgentLinkStatus) {
         Notice::new(Tone::Bad, Label::from(line)).layout(NoticeLayout::Inline).show(ui);
     } else if let Some(port) = status.port {
         Text::new(trf("Agents can connect on 127.0.0.1:{port}.", &[("port", &port)])).show(ui);
+    } else if status.starting {
+        let line = Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>().starting.clone();
+        Text::new(line).shade(Shade::Muted).show(ui);
     } else {
         Text::new(tr("Off: agents can't use this window.").to_string()).shade(Shade::Faint).show(ui);
     }
@@ -144,6 +147,13 @@ impl Agents {
         self.draft = Some(draft);
     }
 
+    /// The link does its file work inside [`Self::sync`], so a test reads the result at once.
+    #[cfg(test)]
+    fn with_inline_jobs(mut self) -> Self {
+        self.link = self.link.take().map(|link| link.jobs(Arc::new(craft_host::InlineJobs)));
+        self
+    }
+
     /// `default` replaces the default agent folder (tests).
     pub fn with_default_folder(mut self, default: Option<PathBuf>) -> Self {
         self.default_folder = default;
@@ -193,7 +203,7 @@ impl Agents {
     /// `allowAgentControl`, which refuses agents when off) and Control Port.
     pub(crate) fn page(&mut self, ui: &mut egui::Ui) {
         use craft_ui::choice::Checkbox;
-        use craft_ui::contract::{Bind, FieldLayout, Props as _, Show as _, ShowContainer as _};
+        use craft_ui::contract::{Bind, FieldLayout, Props as _, ShowContainer as _};
         use craft_ui::form::Field;
 
         let mcp_flag = self.mcp_flag();
@@ -211,7 +221,7 @@ impl Agents {
             let on = draft.get::<bool>(&key).unwrap_or(settings.connect_agents);
             let mut next = None;
             Field::new(crate::i18n::tr("Let AI agents use this window").to_string()).id_salt("connect").layout(FieldLayout::After).show(ui, |ui, _| {
-                next = Checkbox::new(Bind::given(on)).show(ui).events.landed().cloned();
+                next = crate::toolbar::checkbox::indicator(ui, Checkbox::new(Bind::given(on)), on).landed().cloned();
             });
             if let Some(next) = next.filter(|next| *next != on) {
                 draft.set(&key, &next);
@@ -290,7 +300,31 @@ mod tests {
     }
 
     fn agents_with(dir: &Path, switch: AgentSwitch, settings: AgentPrefs) -> Agents {
-        Agents::new(Some(dir.to_path_buf()), "MaterialCraft test".into(), switch, settings, Box::new(|_| Ok(()))).with_default_folder(Some(dir.join("Agents")))
+        Agents::new(Some(dir.to_path_buf()), "MaterialCraft test".into(), switch, settings, Box::new(|_| Ok(())))
+            .with_default_folder(Some(dir.join("Agents")))
+            .with_inline_jobs()
+    }
+
+    /// The link starts off the UI thread, and the page doesn't call it off meanwhile.
+    #[test]
+    fn a_starting_link_is_not_shown_as_off() {
+        let ctx = egui::Context::default();
+        crate::MaterialCraftApp::install_headless_runtime(&ctx, None).expect("runtime");
+        let status_shapes = |starting| {
+            let mut status = AgentLinkStatus::default();
+            status.starting = starting;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| status_line(ui, &status));
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let shows = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+        };
+        let off = crate::i18n::tr("Off: agents can't use this window.");
+        let starting = status_shapes(true);
+        assert!(shows(&status_shapes(false), off));
+        assert!(!shows(&starting, off));
+        assert!(shows(&starting, "Starting the connection for agents…"));
     }
 
     /// Guards the agent rule for the commands an agent's last input step fired (review on #347): they run a frame after

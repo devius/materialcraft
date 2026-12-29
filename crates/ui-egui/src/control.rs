@@ -296,59 +296,56 @@ pub fn handle_agent(app: &mut MaterialCraftApp, ctx: &egui::Context, method: &st
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_files(app: &mut MaterialCraftApp, method: &str, params: &Value, scope: &crate::agents::AgentScope) -> Result<Value, String> {
     let mut params = params.clone();
-    let rel = |folder: Option<&std::path::Path>, path: &str| relative_in(folder, std::path::Path::new(path));
     match method {
         // The package's own file, when it is in the write folder
         "package.save" if params.get("path").is_none_or(Value::is_null) => {
-            let own = app.session.path.clone().ok_or("the package has no file yet: give `path`, relative to the write folder (agent_folders)")?;
-            let inside = rel(scope.write_folder(), &own)
+            let own = app
+                .session
+                .file_identity(app.session.document_id)
+                .ok_or("the package has no file yet: give `path`, relative to the write folder (agent_folders)")?;
+            let inside = scope
+                .workspace
+                .relative_save_name(std::path::Path::new(own))
                 .ok_or("the package's own file is outside the folder agents can save to: give `path`, relative to the write folder (agent_folders)")?;
             params["path"] = json!(inside);
         }
-        // As File > Save As does: a file another open package uses is not written over
-        "package.save" => {
-            if let (Some(folder), Some(path)) = (scope.write_folder(), params.get("path").and_then(Value::as_str))
-                && let Ok(relative) = materialcraft_automation::workspace::relative_path(&materialcraft_engine::file_cmds::package_path(path))
-                && another_package_uses(app, &folder.join(relative))
-            {
-                return Err("another open package already uses this file: save to another name".into());
-            }
-        }
         // A package the window already has open from the read folder is brought forward, not opened twice
         "package.open" => {
-            // Only a path the workspace accepts (relative, inside the read folder) may name an open package; any other goes
-            // to the confined open below, which refuses it
-            if let (Some(folder), Some(path)) = (scope.read_folder(), params.get("path").and_then(Value::as_str))
-                && let Ok(relative) = materialcraft_automation::workspace::relative_path(path)
+            // Resolve through the same read capability as a fresh open, including aliases of the configured folder.
+            if let Some(path) = params.get("path").and_then(Value::as_str)
+                && let Ok(full) = scope.workspace.document_path(path)
+                && let Some(identity) = full.to_str()
+                && let Some((document, ..)) = app.session.open_packages().into_iter().find(|entry| app.session.file_identity(entry.0) == Some(identity))
             {
-                let full = folder.join(relative).display().to_string();
-                if let Some((document, ..)) = app.session.open_packages().into_iter().find(|entry| entry.2 == Some(full.as_str())) {
-                    app.session.activate_document(document).map_err(|e| e.to_string())?;
-                    return Ok(materialcraft_engine::inspect::session(&app.session, None));
+                if document != app.session.document_id {
+                    app.run("package.activate", json!({"document": document})).ok_or("the package is no longer open")?;
                 }
+                return Ok(materialcraft_engine::inspect::session(&app.session, None));
             }
         }
         _ => {}
     }
     // What the person typed into a graph or folder field that still has focus belongs in what the agent saves
     crate::edit_commit::flush_pending_text(app);
+
+    // The confined reader switches documents outside app.run, so preserve pinned views as in File > Open
+    let previous_document = app.session.has_package().then_some(app.session.document_id);
+    let before = if method == "package.open" { crate::graph::view_tabs::before_edit(app, "file.open") } else { None };
     let spare = app.agent_spare.take().unwrap_or_else(|| materialcraft_engine::Session::new(Default::default()));
     let session = std::mem::replace(&mut app.session, spare);
     let mut headless = materialcraft_automation::Headless::confined(session, scope.workspace.clone());
     let result = headless.handle(method, &params);
     app.agent_spare = Some(std::mem::replace(&mut app.session, headless.into_session()));
-    // Workspace paths are relative; the window keeps the file's real path, so Save and the title
-    // name the file the agent opened or saved
-    let folder = if method == "package.save" { scope.write_folder() } else { scope.read_folder() };
-    if let (Some(folder), Some(path)) = (folder, app.session.path.clone().filter(|p| std::path::Path::new(p).is_relative())) {
-        app.session.path = Some(folder.join(path).display().to_string());
-    }
     let result = result.map_err(|e| e.to_string())?;
+    // The window uses the same resolved identity for its title and subsequent Save.
+    if matches!(method, "package.open" | "package.save") {
+        app.session.use_resolved_file_path();
+    }
     match method {
         "package.open" => {
             app.ui.frame_all = true;
             app.toast(format!("{} {}", crate::i18n::tr("An AI agent opened"), app.session.path.clone().unwrap_or_default()), false);
-            crate::windows::after_open(app);
+            app.after_command("file.open", &params, &result, previous_document, before);
         }
         "package.save" => app.toast(format!("{} {}", crate::i18n::tr("An AI agent saved"), app.session.path.clone().unwrap_or_default()), false),
         _ => {}
@@ -360,25 +357,7 @@ fn agent_files(app: &mut MaterialCraftApp, method: &str, params: &Value, scope: 
     Ok(result)
 }
 
-/// Whether an open package other than the active one has its file at `destination`.
-#[cfg(not(target_arch = "wasm32"))]
-fn another_package_uses(app: &MaterialCraftApp, destination: &std::path::Path) -> bool {
-    let same = |path: &str| {
-        let path = std::path::Path::new(path);
-        path == destination || std::fs::canonicalize(path).is_ok_and(|a| std::fs::canonicalize(destination).is_ok_and(|b| a == b))
-    };
-    app.session.open_packages().into_iter().any(|entry| entry.0 != app.session.document_id && entry.2.is_some_and(same))
-}
-
-/// `path` relative to `folder` with forward slashes, when it lies below it.
-#[cfg(not(target_arch = "wasm32"))]
-fn relative_in(folder: Option<&std::path::Path>, path: &std::path::Path) -> Option<String> {
-    let rel = path.strip_prefix(folder?).ok()?;
-    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-/// Agents in the open window: where the link stands (`port`, `launchFlags`, `problem`), the suite's
+/// Agents in the open window: where the link stands (`port`, `starting`, `launchFlags`, `error`), the suite's
 /// `AI-MCP` flag and whether agents may use the window now (the launcher's switch, or Let AI agents use this window
 /// without the flag); `null` without a link.
 #[cfg(not(target_arch = "wasm32"))]
@@ -746,6 +725,7 @@ fn handle_inner(app: &mut MaterialCraftApp, ctx: &egui::Context, method: &str, p
             }
 
             let view_before_edit = crate::graph::view_tabs::before_edit(app, id);
+            let pinned_before = crate::history::before_pinned_edit(app, &params);
             let previous_document = app.session.has_package().then_some(app.session.document_id);
             match crate::cook::guard("command request", || {
                 Ok(crate::view2d::with_background(app, id, &params, |session| {
@@ -753,7 +733,8 @@ fn handle_inner(app: &mut MaterialCraftApp, ctx: &egui::Context, method: &str, p
                 }))
             }) {
                 Ok(Ok(v)) => {
-                    app.after_command(id, &params, previous_document, view_before_edit);
+                    app.after_command(id, &params, &v, previous_document, view_before_edit);
+                    crate::history::after_pinned_edit(app, pinned_before);
                     app.show_pattern_selection(id, &params, &v);
                     ok(v)
                 }
@@ -814,7 +795,7 @@ fn handle_inner(app: &mut MaterialCraftApp, ctx: &egui::Context, method: &str, p
         "ui.set" => {
             // Apply hook keys separately after merging the state
             let mut patch = p.clone();
-            let keys = match crate::control_hooks::SetKeys::take(&mut patch) {
+            let keys = match crate::control_hooks::SetKeys::take(&mut patch).and_then(|keys| keys.validate_view(app)) {
                 Ok(keys) => keys,
                 Err(e) => return Some(err(e)),
             };
@@ -827,8 +808,20 @@ fn handle_inner(app: &mut MaterialCraftApp, ctx: &egui::Context, method: &str, p
 
             match serde_json::from_value::<crate::state::UiState>(cur) {
                 Ok(mut ui) => {
+                    if patch.get("shortcutOverrides").is_some() && !ui.shortcut_overrides.load_notes().is_empty() {
+                        return Some(err("shortcutOverrides contains entries that could not be loaded"));
+                    }
+
                     if !ui.graph_camera.projects() {
                         return Some(err("graph camera pan exceeds the drawing coordinate range"));
+                    }
+
+                    let click = ui
+                        .shortcut_overrides
+                        .iter()
+                        .find_map(|(command, keys)| Some((command, keys.iter().find(|key| crate::material_craft_app::is_click(key))?)));
+                    if let Some((command, key)) = click {
+                        return Some(err(format!("shortcutOverrides.{command}: `{key}` is a mouse press, and these shortcuts take keys")));
                     }
 
                     ui.graph_camera = ui.graph_camera.sanitized();
@@ -917,6 +910,7 @@ fn inspect(app: &mut MaterialCraftApp, ctx: &egui::Context, p: &Value) -> Value 
         "inspectedGraph": shown.inspected_graph.map(|target| json!({"document": target.document, "graph": target.graph})),
         "inspectedPackage": shown.inspected_package,
         "inspectedFolder": shown.inspected_folder.as_ref().map(|(document, path)| json!({"document": document, "folder": path})),
+        "inspectedResource": shown.inspected_resource.as_ref().map(|(document, name)| json!({"document": document, "name": name})),
         "subgraph": match target {
             crate::graph::editor_target::EditorTarget::Function => shown.function_editor.as_ref()
                 .map(|editor| json!({"kind": "function", "graph": shown.session.graph, "node": editor.node, "target": editor.command_target(), "selection": editor.selection, "selectedWires": editor.selected_wire_refs(shown), "inspectedNode": editor.inspected_node})),
@@ -1209,6 +1203,44 @@ mod tests {
         assert_eq!(app.ui.prefs.autosave_minutes, 9);
     }
 
+    /// A mouse press among the shortcuts runs nothing, so it must not replace a command's keys.
+    #[test]
+    fn mouse_presses_stay_out_of_the_shortcuts() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let reply = handle(&mut app, &ctx, "ui.set", &json!({"shortcutOverrides": {"ui.newGraph": ["Cmd+Shift+K"]}}));
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let reply = handle(&mut app, &ctx, "ui.set", &json!({"shortcutOverrides": {"ui.newGraph": ["Shift+MMB"]}, "prefs": {"autosaveMinutes": 7}}));
+        assert!(reply["error"].as_str().is_some_and(|error| error.contains("ui.newGraph") && error.contains("Shift+MMB")), "{reply}");
+        assert_eq!(app.ui.shortcut_overrides.get("ui.newGraph"), Some(&["Cmd+Shift+K".to_owned()][..]));
+        assert_ne!(app.ui.prefs.autosave_minutes, 7);
+
+        // A settings file keeps its keys, and a command with only mouse presses gets its default keys
+        app.ui.shortcut_overrides.insert("ui.newGraph", vec!["Shift+MMB".into()]);
+        app.ui.shortcut_overrides.insert("ui.newFunctionGraph", vec!["Shift+MMB".into(), "Cmd+Shift+K".into()]);
+        app.ui.shortcut_overrides.insert("edit.paste", Vec::new());
+        app.apply_prefs();
+        let shortcuts: Vec<_> = app.ui.shortcut_overrides.iter().map(|(command, keys)| (command, keys.join(", "))).collect();
+        assert_eq!(shortcuts, [("edit.paste", String::new()), ("ui.newFunctionGraph", "Cmd+Shift+K".to_owned())]);
+    }
+
+    #[test]
+    fn ui_set_refuses_shortcut_patches_with_dropped_bindings() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.ui.shortcut_overrides.insert("ui.newGraph", vec!["Cmd+Shift+K".into()]);
+        app.ui.prefs.autosave_minutes = 9;
+        let original = serde_json::to_value(&app.ui).unwrap();
+        let mut keys = vec!["Cmd+N"; craft_keymap::MAX_BINDINGS];
+        keys.push("Shift+MMB");
+
+        for overrides in [json!({"ui.newGraph": keys}), json!([{"command": "ui.newGraph", "keys": keys}])] {
+            let reply = handle(&mut app, &ctx, "ui.set", &json!({"shortcutOverrides": overrides, "prefs": {"autosaveMinutes": 7}}));
+            assert!(reply["error"].as_str().is_some_and(|error| error.contains("shortcutOverrides")), "{reply}");
+            assert_eq!(serde_json::to_value(&app.ui).unwrap(), original);
+        }
+    }
+
     #[test]
     fn ui_set_takes_the_old_brightness_levels() {
         let mut app = app();
@@ -1216,13 +1248,12 @@ mod tests {
         let before = app.ui.prefs.appearance.clone();
         let r = handle(&mut app, &ctx, "ui.set", &json!({"prefs": {"brightness": "light"}}));
         assert_eq!(r["ok"], json!(true), "{r}");
-        let (theme, mode) = crate::appearance::brightness_choices()[3].clone();
+        let (theme, mode) = crate::theme::Brightness::Light.choice();
         assert_eq!((app.ui.prefs.appearance.theme.as_ref(), app.ui.prefs.appearance.mode.as_ref()), (Some(&theme), Some(&mode)));
         assert_ne!(app.ui.prefs.appearance, before, "light is not the default level");
     }
 
-    /// `ui.set {"prefs": {"accent": ..}}` takes production's accent names, and the next frame's accent fill follows it;
-    /// an unknown name falls back to Cyan, the theme's own.
+    /// `ui.set` takes the saved accent names. An unknown name restores the theme's own indicator next frame.
     #[test]
     fn ui_set_takes_an_accent_and_the_frame_shows_it() {
         let ctx = egui::Context::default();
@@ -1231,20 +1262,20 @@ mod tests {
             eframe::App::raw_input_hook(app, &ctx, &mut egui::RawInput::default());
             let mut seen = None;
             ctx.run_ui(egui::RawInput::default(), |ui| {
-                seen = Some(craft_ui::runtime::env::Env::of(ui).tokens.tokens().color(craft_theme::ColorToken::AccentSolid));
+                seen = Some(craft_ui::runtime::env::Env::of(ui).tokens.tokens().color(craft_theme::ColorToken::AccentIndicator));
             })
             .textures_delta
             .clear();
             seen.expect("a pass ran")
         };
         let mut app = app();
-        let cyan = fill(&mut app);
+        let theme_color = fill(&mut app);
         let r = handle(&mut app, &ctx, "ui.set", &json!({"prefs": {"accent": "copper"}}));
         assert_eq!(r["ok"], json!(true), "{r}");
         assert_eq!(app.ui.prefs.accent, crate::theme::Accent::Copper);
-        assert_ne!(fill(&mut app), cyan, "the copper accent reached the frame");
+        assert_ne!(fill(&mut app), theme_color, "the copper accent reached the frame");
         handle(&mut app, &ctx, "ui.set", &json!({"prefs": {"accent": "sepia"}}));
-        assert_eq!(fill(&mut app), cyan, "an unknown accent shows the theme's own");
+        assert_eq!(fill(&mut app), theme_color, "an unknown accent shows the theme's own");
     }
 
     /// Guards `ui.set` on engine-backed preferences (review on #347): the engine takes the new grid size at once,

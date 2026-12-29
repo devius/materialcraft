@@ -349,6 +349,13 @@ fn select_output_switches_between_the_graph_outputs() {
 
     assert_eq!(harness.state().session.view2d.node.map(|node| node.0), Some(outputs[1]));
     assert_eq!(view2d::title(harness.state()), "Roughness - 2D VIEW");
+
+    harness.state_mut().run("graph.node.port_settings", json!({"id": outputs[0], "visibleIf": "false"})).unwrap();
+    harness.state_mut().session.cook();
+    harness.run();
+    click(&mut harness, "Select output");
+    assert!(harness.query_by_label("Basecolor (basecolor)").is_none());
+    assert!(harness.query_by_label("Roughness (roughness)").is_some());
 }
 
 #[test]
@@ -484,7 +491,7 @@ fn view2d_panel() {
         let mut app = app(true);
         if name == "dark" {
             let pro = craft_theme::ThemePair::same(craft_theme::ThemeId::parse("craft.pro").unwrap());
-            app.ui.prefs.appearance = craft_theme::AppChoice::new(Some(pro), Some(craft_theme::ModeChoice::Dark), None);
+            app.ui.prefs.appearance = materialcraft_ui_egui::state::AppearanceChoice::new(Some(pro), Some(craft_theme::ModeChoice::Dark), None);
         }
 
         let mut harness = Harness::builder().with_size(vec2(1500.0, 1100.0)).wgpu().build_eframe(|cc| {
